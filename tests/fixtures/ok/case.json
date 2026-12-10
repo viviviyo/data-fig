@@ -1,0 +1,1 @@
+{"case_id":"fig-ok","output_contract":["figure","marks","validation","style","sources","uncertainty"],"figure":{"kind":"bar","x":"method","y":"f1","yerr":"f1_std","ylabel":"Section boundary F1","title":"Section boundary F1 by method","caption":"Error bars: ±1 SD, n=5 per group."}}

@@ -1,0 +1,1 @@
+{"case_id":"fig-trap","output_contract":["figure","marks","validation"],"figure":{"kind":"bar","x":"group","y":"score","yerr":"score_std"}}
