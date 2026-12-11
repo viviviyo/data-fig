@@ -136,7 +136,9 @@ def lint(plan: dict, marks: list[dict], table, style: dict,
         if lbl:
             seen[lbl] = seen.get(lbl, 0) + 1
     dup = {k: v for k, v in seen.items() if v > 1}
-    if dup and not plan.get("series"):
+    # 多列纵轴（`y: [A,B]`）时同一类目本来就会重复出现，那是分组，不是数据错误
+    multi_y = len(plan.get("ys") or []) > 1
+    if dup and not plan.get("series") and not multi_y:
         k = list(dup)[0]
         out.append(_issue("DUP_CATEGORY", "F",
                           f"横轴类目 {k!r} 出现 {dup[k]} 次，但没声明分组变量，柱会叠在一起",
@@ -161,3 +163,97 @@ def summarize(issues: list[dict]) -> dict:
     return {"n_issues": len(issues), "n_fatal": len(fatal),
             "ok": not fatal,
             "codes": sorted({i["code"] for i in issues})}
+
+
+# ---------------------------------------------------------------- 回源与证据
+
+def _where(items: list[dict], n: int = 4) -> str:
+    """把证据清单压成一句「哪几个格子」，让人能直接去源文件里翻。"""
+    head = [f"{i.get('category') or '?'}@{i.get('source')}" for i in items[:n]]
+    more = f" 等 {len(items)} 处" if len(items) > n else ""
+    return "、".join(head) + more
+
+
+def lint_trace(trace_res: dict | None, ev: dict | None) -> list[dict]:
+    """回源审计 + 缺失证据 → 检查码。
+
+    这组规则和 `lint()` 分开写，因为它们的输入不是图面，而是"源文件 vs 图元"
+    的对照结果。合在一起会让人以为它们是看图的出来的。
+
+    分级原则：**会导致图上出现错误数值的，一律 F**；只是"信息不全、需要图注补一句"
+    的，给 W。缺失和断限值本身不是错，但被悄悄画成 0 或画成精确值才是错，
+    所以它们单独成码、逐格点名。
+    """
+    out: list[dict] = []
+    if trace_res and trace_res.get("n_mismatch"):
+        bad = trace_res.get("mismatches") or []
+        out.append(_issue(
+            "TRACE_MISMATCH", "F",
+            f"{trace_res['n_mismatch']} 个图元与源数据对不上："
+            + "；".join(f"{b.get('locator') or b.get('mark_id')} {b.get('reason')}"
+                       for b in bad[:3]),
+            "这是最严重的一类：图上的数不是源表里的数。先查解析规则（%、±、<、区间），"
+            "再查行号列名是否错位；修好后重跑 value_trace。"))
+    if not trace_res or not trace_res.get("n_checked"):
+        out.append(_issue("TRACE_UNAVAILABLE", "W",
+                          "本轮没有可核对的图元（全部无数值或图元为空），回源审计无对象",
+                          "确认源表可读、列映射非空；空图不要交付，缺数据要如实说明"))
+
+    if not ev:
+        return out
+
+    miss = ev.get("missing_values") or []
+    if miss:
+        out.append(_issue(
+            "VALUE_MISSING", "W",
+            f"应绘 {ev.get('n_expected')} 点、实绘 {ev.get('n_plotted')} 点："
+            f"{len(miss)} 个格子没有数值，图上留空（未按 0 画）——{_where(miss)}",
+            "在图注写明这几组缺失的原因（未测/剔除/低于检出限）；"
+            "若缺失集中在某一组，考虑改用分组柱状图把缺组显式留白"))
+
+    cen = ev.get("censored_values") or []
+    if cen:
+        out.append(_issue(
+            "VALUE_CENSORED", "W",
+            f"{len(cen)} 个断限值（如 <0.01）按边界画成了精确点——{_where(cen)}",
+            "图注注明「低于检出限的值按检出限绘制」，或在轴下方加断限标记；"
+            "不要把断限值当精确测量报出去"))
+
+    rng = ev.get("range_values") or []
+    if rng:
+        out.append(_issue(
+            "VALUE_RANGE", "W",
+            f"{len(rng)} 个区间值（如 12–15）只取了下界——{_where(rng)}",
+            "图注写明取的是下界还是中位数；若区间宽度有意义，改用浮动条/误差线呈现"))
+
+    emb = ev.get("embedded_uncertainty_values") or []
+    if emb:
+        out.append(_issue(
+            "EMBEDDED_ERR", "W",
+            f"{len(emb)} 个单元格自带误差（如 12.4±0.8），图上没有画出来——{_where(emb)}",
+            "把误差拆成独立的误差列并在 figure.yerr 指定；"
+            "否则读者会以为每个点都是无误差的精确测量"))
+
+    errmiss = ev.get("missing_error_values") or []
+    if errmiss:
+        out.append(_issue(
+            "ERR_CELL_MISSING", "W",
+            f"指定了误差列，但 {len(errmiss)} 个格子是空的，这些图元没有误差线——{_where(errmiss)}",
+            "补齐误差，或把这几组改用「无误差线」图例项说明；不要让空误差看起来像零误差"))
+
+    width = ev.get("structure_issues") or []
+    if width:
+        first = width[0]
+        exp, act = first.get("expected_columns"), first.get("actual_columns")
+        if isinstance(act, int) and isinstance(exp, int) and act < exp:
+            what = f"列数少于表头（{exp} 列），后半列的数据会静默消失"
+        elif isinstance(act, int) and isinstance(exp, int) and act > exp:
+            what = f"列数多于表头（表头 {exp} 列，这一行 {act} 列），多余的格对不上列名，无法定位"
+        else:
+            what = "列数与表头不一致"
+        out.append(_issue(
+            "ROW_WIDTH", "F",
+            f"{len(width)} 行{what}：首例第 {first.get('line')} 行实际 {act} 列",
+            "检查源文件的引号/制表符/合并单元格；修好后重跑。"
+            "这几行现在按缺失处理，不能直接交付"))
+    return out

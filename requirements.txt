@@ -1,3 +1,5 @@
 python>=3.9
-matplotlib>=3.5   # 可选：出 PNG/PDF 预览
-openpyxl>=3.0     # 可选：读 .xlsx
+# 下列依赖都是可选的：核心链路（读表 → 映射 → 回源审计 → 校验 → SVG）
+# 只依赖 Python 标准库，缺包也能跑完并给出诚实结论。
+matplotlib>=3.5   # 可选：出 PNG/PDF 预览；缺了走 svg_fallback.py
+openpyxl>=3.0     # 可选：读 .xlsx 的第二条兜底路径；缺了走标准库 readers.py

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import re
 
+import values
+
 KINDS = {"bar", "barh", "line", "scatter", "box", "heatmap", "pie", "grouped_bar"}
 
 #: 列名里出现这些词，才允许当成「误差列」自动用；不猜别的。
@@ -28,36 +30,71 @@ def _is_num_col(table, col: str) -> bool:
     return len(good) >= max(1, len(vals) // 2)
 
 
+def _has_col(table, name) -> bool:
+    try:
+        table.col_index(name)
+        return True
+    except KeyError:
+        return False
+
+
 def build_plan(case: dict, table) -> dict:
-    """定图型与列映射。case.json 给了就照给；没给就按「首列文本做 x、首个数值列做 y」推。"""
+    """定图型与列映射。case.json 给了就照给；没给就按「首列文本做 x、首个数值列做 y」推。
+
+    显式配置的列名要做真实性校验：
+      · `x` / `y` 指向不存在的列 → 直接失败并列出可选列名（猜一个列去画才是更糟的）；
+      · `series` / `yerr` 指向不存在的列 → 降级（丢掉分组或误差线），
+        因为主图仍然成立，不该因为一个可选列写错就整张图不出。
+    """
     fig = case.get("figure") or {}
     kind = str(fig.get("kind") or case.get("kind") or "").lower()
     x = fig.get("x") or case.get("x")
-    y = fig.get("y") or case.get("y")
+
+    raw_y = fig.get("y") or case.get("y")
+    # 多列纵轴是常见写法（`y: ["A","B","C"]`），当成多系列，不要因为它不是字符串就整个失败
+    if isinstance(raw_y, (list, tuple)):
+        ys = [str(v).strip() for v in raw_y if str(v).strip()]
+    else:
+        ys = [str(raw_y).strip()] if raw_y else []
 
     headers = table.headers
     if not x:
         text_cols = [h for h in headers if not _is_num_col(table, h)]
         x = text_cols[0] if text_cols else headers[0]
-    if not y:
+    if not ys:
         num_cols = [h for h in headers if h != x and _is_num_col(table, h)]
         if not num_cols:
             raise ValueError("表里没有可作纵轴的数值列；列有：" + "、".join(headers))
-        y = num_cols[0]
+        ys = [num_cols[0]]
+    if kind and kind not in KINDS:
+        # 拼错的图型名不能静默画成柱状图：那等于用一张错图回答了一个没被理解的需求
+        raise ValueError(f"不支持的图型 {kind!r}；支持：{'、'.join(sorted(KINDS))}")
     if kind not in KINDS:
-        kind = "grouped_bar" if fig.get("series") or case.get("series") else "bar"
+        kind = "grouped_bar" if (fig.get("series") or case.get("series") or len(ys) > 1) else "bar"
+
+    if not _has_col(table, x):
+        raise ValueError(f"figure.x={x!r} 在 {table.path.name} 里不存在；"
+                         f"可选列：{'、'.join(headers)}")
+    for name in ys:
+        if not _has_col(table, name):
+            raise ValueError(f"figure.y={name!r} 在 {table.path.name} 里不存在；"
+                             f"可选列：{'、'.join(headers)}")
 
     series = fig.get("series") or case.get("series")
+    if series and not _has_col(table, series):
+        series = None                      # 可选列写错：降级，不整张图失败
     err = fig.get("yerr") or case.get("yerr")
+    if err and not _has_col(table, err):
+        err = None
     if not err:
-        cand = [h for h in headers if h not in (x, y, series) and ERR_HINT.search(h)]
+        cand = [h for h in headers if h not in (x, *ys, series) and ERR_HINT.search(h)]
         err = cand[0] if cand else None
 
     return {
-        "kind": kind, "x": x, "y": y, "series": series, "yerr": err,
+        "kind": kind, "x": x, "y": ys[0], "ys": ys, "series": series, "yerr": err,
         "title": fig.get("title") or case.get("title") or "",
         "xlabel": fig.get("xlabel") or x,
-        "ylabel": fig.get("ylabel") or y,
+        "ylabel": fig.get("ylabel") or ys[0],
         "unit": fig.get("unit") or case.get("unit") or "",
         "caption": fig.get("caption") or case.get("caption") or "",
         "sig": fig.get("significance") or case.get("significance"),
@@ -66,19 +103,24 @@ def build_plan(case: dict, table) -> dict:
 
 
 def _fmt(v) -> str:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return str(v)
-    return f"{f:g}"
+    """显示用字符串。走 values.fmt 保留 12 位有效数字。
+
+    不能直接用 `f"{f:g}"`：%g 默认只给 6 位，`1234567.8` 会被写成
+    `1.23457e+06`，图上的数就和源表对不上了 —— 这正是题面点名的第一种失败。
+    """
+    return values.fmt(v)
 
 
 def build_marks(plan: dict, table) -> list[dict]:
-    """按 plan 把每个数据点摊成一条 mark，坐标精确到源表单元格。"""
-    kind, xcol, ycol = plan["kind"], plan["x"], plan["y"]
+    """按 plan 把每个数据点摊成一条 mark，坐标精确到源表单元格。
+
+    支持多列纵轴：`plan["ys"]` 有多列时按列摊开，每条 mark 的 `series` 就是列名。
+    这样 `y: ["A","B"]` 这种常见写法不会因为"不是单个字符串"而整张图失败。
+    """
+    kind, xcol = plan["kind"], plan["x"]
     series_col, err_col = plan["series"], plan["yerr"]
+    ycols = plan.get("ys") or [plan["y"]]
     xidx = table.col_index(xcol)
-    yvals = table.numeric_column(ycol)
     marks: list[dict] = []
     seq = 0
 
@@ -86,61 +128,71 @@ def build_marks(plan: dict, table) -> list[dict]:
         # 热图：一个格子一个 mark，行列都要能回指
         for r, row in enumerate(table.rows, start=1):
             for c, h in enumerate(table.headers, start=1):
-                if h in (xcol,) or not _looks_number(row[c - 1] if c - 1 < len(row) else ""):
+                if h in (xcol,):
+                    continue
+                num = values.parse_num(row[c - 1] if c - 1 < len(row) else "")
+                if num is None:
                     continue
                 seq += 1
                 marks.append({"mark_id": f"cell-{seq}", "kind": "heatmap-cell",
                               "row_label": row[xidx].strip() if xidx < len(row) else "",
                               "col_label": h,
-                              "value": _fmt(row[c - 1]),
-                              "source": {"file": table.path.name, "sheet": table.sheet,
+                              "x_col": xcol,
+                              "value": _fmt(num),
+                              "value_num": num,
+                              #: 源格原文（如 `<0.01`、`12.4±0.8`）。图上画的是解析后的数，
+                              #: 报告与复核要看到原样写法，否则断限值会被读成精确测量。
+                              "text": row[c - 1],
+                              "source": {"file": table.source_name, "sheet": table.sheet,
                                          "row_index": table.row_line(r),
                                          "col_header": h, "col_index": c}})
         return marks
 
-    for r, yv, raw in yvals:
-        xcell = table.cell(r, xcol)
-        series = None
-        if series_col:
-            try:
-                series = table.cell(r, series_col)["value"].strip()
-            except KeyError:
-                series = None
-        err = None
-        if err_col:
-            try:
-                e = table.cell(r, err_col)["value"].strip()
-                err = float(e.replace(",", "")) if e else None
-            except (KeyError, ValueError):
-                err = None
-        seq += 1
-        mark = {
-            "mark_id": f"m{seq}",
-            "kind": {"barh": "bar", "grouped_bar": "bar", "line": "point",
-                     "scatter": "point", "box": "box", "pie": "sector"}.get(kind, "bar"),
-            "series": series or ycol,
-            "x_label": xcell["value"].strip(),
-            "value": _fmt(yv if yv is not None else raw),
-            "numeric": yv is not None,
-            "error": err,
-            "source": {"file": xcell["file"], "sheet": xcell["sheet"],
-                       "row_index": xcell["row_index"],
-                       "col_header": ycol, "col_index": ycell_col(table, ycol)},
-        }
-        if err_col:
-            mark["error_source"] = {
-                "file": table.path.name, "row_index": table.row_line(r),
-                "col_header": err_col, "col_index": table.col_index(err_col) + 1}
-        marks.append(mark)
+    for ycol in ycols:
+        for r, yv, raw in table.numeric_column(ycol):
+            xcell = table.cell(r, xcol)
+            series = None
+            if series_col:
+                try:
+                    series = table.cell(r, series_col)["value"].strip()
+                except KeyError:
+                    series = None
+            err = None
+            if err_col:
+                try:
+                    e = table.cell(r, err_col)["value"].strip()
+                    err = values.parse_num(e) if e else None
+                except (KeyError, ValueError):
+                    err = None
+            seq += 1
+            mark = {
+                "mark_id": f"m{seq}",
+                "kind": {"barh": "bar", "grouped_bar": "bar", "line": "point",
+                         "scatter": "point", "box": "box", "pie": "sector"}.get(kind, "bar"),
+                # 多列纵轴时用列名当系列名；单列时沿用分组列或列名
+                "series": (ycol if len(ycols) > 1 else (series or ycol)),
+                "x_label": xcell["value"].strip(),
+                #: 类目所在的列名。回源审计用它核对"这一行的类目确实是图上标的那个"，
+                #: 否则行号错位到数值相同的另一行时会被漏掉。
+                "x_col": xcol,
+                "value": _fmt(yv if yv is not None else raw),
+                #: 精确数值。回源审计拿它与源单元格逐位比对，
+                #: 不用显示字符串比 —— 那会把格式差异误判成数据不一致。
+                "value_num": yv,
+                #: 源格原文。图上画的是解析后的数，报告与复核要看到原样写法。
+                "text": raw,
+                "numeric": yv is not None,
+                "error": err,
+                "source": {"file": xcell["file"], "sheet": xcell["sheet"],
+                           "row_index": xcell["row_index"],
+                           "col_header": ycol, "col_index": ycell_col(table, ycol)},
+            }
+            if err_col:
+                mark["error_source"] = {
+                    "file": table.source_name, "row_index": table.row_line(r),
+                    "col_header": err_col, "col_index": table.col_index(err_col) + 1}
+            marks.append(mark)
     return marks
-
-
-def _looks_number(v: str) -> bool:
-    try:
-        float(str(v).replace(",", ""))
-        return True
-    except (TypeError, ValueError):
-        return False
 
 
 def ycell_col(table, col: str) -> int:

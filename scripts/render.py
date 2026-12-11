@@ -64,11 +64,18 @@ def _errs(marks: list[dict]) -> list[float] | None:
     原始误差如果 < 0（数据错误或录入时把减号带进来了），画图不能崩，
     所以这里取绝对值先画出来，同时由 lint 报 ERR_NEGATIVE，
     report 里会写明「图上按 |e| 绘制，源数据待核」。
+
+    某一条缺误差时补 NaN：matplotlib 会跳过该点不画误差线，
+    既不会崩，也不会把它当成 0 误差（那等于宣称"测量无误差"）。
     """
     present = [m for m in marks if m.get("error") is not None]
     if not present:
         return None
-    return [abs(float(m["error"])) for m in marks]
+    out: list[float] = []
+    for m in marks:
+        e = m.get("error")
+        out.append(abs(float(e)) if e is not None else float("nan"))
+    return out
 
 
 def _series_groups(marks: list[dict]) -> dict[str, list[dict]]:
@@ -142,9 +149,18 @@ def draw(plan: dict, marks: list[dict], style: dict):
     elif kind == "pie":
         # 饼图的每一块必须是真值；缺失格不画扇区，也不并进去凑 100%
         keep = [(m, _num(m)) for m in marks if _num(m) == _num(m)]
-        ax.pie([v for _, v in keep],
-               labels=[m["x_label"] for m, _ in keep],
-               colors=[palette[i % len(palette)] for i in range(len(keep))],
+        neg = [m for m, v in keep if v < 0]
+        if neg:
+            # 不取绝对值硬画：负的份额没有"占比"含义，画出来就是错图
+            raise ValueError(
+                f"饼图不能有负值：{len(neg)} 个图元为负（如 {neg[0].get('x_label')!r}"
+                f"={neg[0].get('value')}）；请改用柱状图，或先核对源数据")
+        positive = [(m, v) for m, v in keep if v > 0]
+        if not positive:
+            raise ValueError("饼图没有可用的正值数据（全为 0 或缺失），无法表达占比")
+        ax.pie([v for _, v in positive],
+               labels=[m["x_label"] for m, _ in positive],
+               colors=[palette[i % len(palette)] for i in range(len(positive))],
                textprops={"fontsize": style["font_size"]})
         ax.axis("equal")
 
